@@ -70,9 +70,16 @@ function recordOutcome({ signalId, pnl, note }) {
   state.currentBalance += pnl;
   if (state.currentBalance > state.balanceHigh) state.balanceHigh = state.currentBalance;
 
+  // Carry the source/setup/signal forward from the original signal so
+  // getStatsBySource() can group trades without a second lookup.
+  const matchedSignal = signalId ? state.signals.find((s) => s.id === signalId) : null;
+
   state.trades.push({
     ts: new Date().toISOString(),
     signalId: signalId || null,
+    source: matchedSignal ? matchedSignal.source || "bgc" : "unknown",
+    setup: matchedSignal ? matchedSignal.setup || "unspecified" : "unspecified",
+    signal: matchedSignal ? matchedSignal.signal : null,
     pnl,
     note: note || "",
     balanceAfter: state.currentBalance,
@@ -80,6 +87,50 @@ function recordOutcome({ signalId, pnl, note }) {
 
   save(state);
   return getStatus();
+}
+
+// Report-only: win rate / expectancy grouped by signal source (bgc vs
+// custom) and by setup type. Never changes any risk parameter itself --
+// it's just the numbers so you can decide whether to keep, tighten, or
+// drop a source.
+function summarize(trades) {
+  const wins = trades.filter((t) => t.pnl > 0).length;
+  const losses = trades.filter((t) => t.pnl < 0).length;
+  const scratches = trades.filter((t) => t.pnl === 0).length;
+  const totalPnl = trades.reduce((sum, t) => sum + t.pnl, 0);
+  return {
+    trades: trades.length,
+    wins,
+    losses,
+    scratches,
+    winRate: trades.length ? (wins / trades.length) * 100 : null,
+    totalPnl,
+    avgPnl: trades.length ? totalPnl / trades.length : null,
+  };
+}
+
+function getStatsBySource() {
+  const state = load();
+
+  const sources = [...new Set(state.trades.map((t) => t.source || "unknown"))];
+  const bySource = sources.map((source) => ({
+    source,
+    ...summarize(state.trades.filter((t) => (t.source || "unknown") === source)),
+  }));
+
+  const setupKeys = [
+    ...new Set(state.trades.map((t) => `${t.source || "unknown"}::${t.setup || "unspecified"}`)),
+  ];
+  const bySetup = setupKeys.map((key) => {
+    const [source, setup] = key.split("::");
+    return {
+      source,
+      setup,
+      ...summarize(state.trades.filter((t) => (t.source || "unknown") === source && (t.setup || "unspecified") === setup)),
+    };
+  });
+
+  return { bySource, bySetup };
 }
 
 function getStatus() {
@@ -147,4 +198,4 @@ function checkRisk() {
   return { allowed: true, reason: null, balance: status.currentBalance };
 }
 
-module.exports = { recordSignal, recordOutcome, getStatus, checkRisk, JOURNAL_PATH };
+module.exports = { recordSignal, recordOutcome, getStatus, getStatsBySource, checkRisk, JOURNAL_PATH };

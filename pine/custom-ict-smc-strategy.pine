@@ -1,0 +1,314 @@
+//@version=5
+// ============================================================
+// Independent ICT/SMC Strategy (Custom) -- NOT the BGC Golden Pocket Pro+
+// script. This is a from-scratch implementation of the concepts researched
+// from the Whop course material (Core Concepts / Mentorship / Live Classes):
+// liquidity sweep -> market structure shift (with displacement) -> fair
+// value gap -> OTE / golden-pocket retracement entry, with an optional SMT
+// divergence confluence check against a correlated symbol (NQ<->ES by
+// default).
+//
+// This exists so trade signals don't depend on Antonio's invite-only
+// script. It is meant to run ALONGSIDE the BGC alerts for now (not replace
+// them) so real performance can be compared before deciding to drop BGC.
+// The webhook receiver tags every signal from this script with
+// source = "custom" (vs "bgc"), and /stats reports win rate/expectancy
+// per source and per setup so you can see -- with real numbers, not
+// vibes -- which one is actually working.
+//
+// HONEST LIMITATIONS -- read before trusting this:
+//  - Swing highs/lows use confirmed pivots (a few bars of lag), so "market
+//    structure" here is a reasonable approximation, not a perfect real-time
+//    read of every liquidity pool.
+//  - "Displacement" is a simple ATR-multiple body-size filter, not a full
+//    momentum/imbalance study.
+//  - The OTE zone is measured off the sweep extreme to the post-MSS extreme
+//    and re-extends while price keeps making new highs/lows before it
+//    retraces -- a common approach, but a simplification of full manual
+//    Fibonacci placement.
+//  - SMT divergence compares confirmed pivots only, same lag as above.
+//  - This is a heuristic, rules-based approximation of a discretionary
+//    concept. Watch it print signals on your chart for a while and compare
+//    against setups you'd take manually before trusting the alerts.
+// ============================================================
+
+indicator("Independent ICT/SMC Strategy (Custom)", overlay = true, max_boxes_count = 200, max_lines_count = 200, max_labels_count = 200)
+
+// ============================================================
+// INPUTS
+// ============================================================
+swingLen        = input.int(5, "Swing lookback (bars each side)", minval = 2, maxval = 20, group = "Market Structure")
+displaceMultATR = input.float(1.5, "Displacement candle size (x ATR)", minval = 0.5, step = 0.1, group = "Displacement / FVG")
+atrLen          = input.int(14, "ATR length", minval = 5, group = "Displacement / FVG")
+minFvgPts       = input.float(0.0, "Minimum FVG size (points, 0 = off)", minval = 0.0, group = "Displacement / FVG")
+oteMin          = input.float(0.618, "OTE zone start (retracement %)", minval = 0.5, maxval = 0.99, step = 0.001, group = "OTE / Golden Pocket")
+oteMax          = input.float(0.79, "OTE zone end (retracement %)", minval = 0.5, maxval = 0.99, step = 0.001, group = "OTE / Golden Pocket")
+setupValidBars  = input.int(40, "Max bars a setup stays valid waiting for MSS / OTE touch", minval = 5, group = "OTE / Golden Pocket")
+correlatedSym   = input.symbol("CME_MINI:ES1!", "Correlated symbol (NQ<->ES etc.)", group = "SMT Divergence")
+requireSMT      = input.bool(false, "Require SMT divergence for Entry (stricter, fewer signals)", group = "SMT Divergence")
+useSession      = input.bool(true, "Only allow signals during key session windows (ET)", group = "Session Filter")
+sess1           = input.session("0825-0840", "Session 1", group = "Session Filter")
+sess2           = input.session("0950-1015", "Session 2", group = "Session Filter")
+sess3           = input.session("1255-1310", "Session 3", group = "Session Filter")
+sess4           = input.session("1455-1510", "Session 4", group = "Session Filter")
+
+// ============================================================
+// SESSION FILTER
+// ============================================================
+inSess1 = not na(time(timeframe.period, sess1 + ":1234567", "America/New_York"))
+inSess2 = not na(time(timeframe.period, sess2 + ":1234567", "America/New_York"))
+inSess3 = not na(time(timeframe.period, sess3 + ":1234567", "America/New_York"))
+inSess4 = not na(time(timeframe.period, sess4 + ":1234567", "America/New_York"))
+inKeySession = not useSession or inSess1 or inSess2 or inSess3 or inSess4
+
+// ============================================================
+// CONFIRMED SWING HIGH / LOW
+// ============================================================
+swHigh = ta.pivothigh(high, swingLen, swingLen)
+swLow  = ta.pivotlow(low, swingLen, swingLen)
+
+var float lastSwingHigh = na
+var float lastSwingLow  = na
+
+if not na(swHigh)
+    lastSwingHigh := swHigh
+if not na(swLow)
+    lastSwingLow := swLow
+
+// ============================================================
+// ATR / DISPLACEMENT (measured on the middle bar of the 3-bar FVG pattern)
+// ============================================================
+atrVal  = ta.atr(atrLen)
+bodyMid = math.abs(close[1] - open[1])
+isDisplacementUp   = close[1] > open[1] and bodyMid > atrVal * displaceMultATR
+isDisplacementDown = close[1] < open[1] and bodyMid > atrVal * displaceMultATR
+
+// ============================================================
+// FAIR VALUE GAP (3-bar imbalance: bar[2] .. bar[1] displacement .. bar[0])
+// ============================================================
+bullFvg = low > high[2] and (minFvgPts == 0 or (low - high[2]) >= minFvgPts)
+bearFvg = high < low[2] and (minFvgPts == 0 or (low[2] - high) >= minFvgPts)
+
+bullFvgTop = bullFvg ? low : na
+bullFvgBot = bullFvg ? high[2] : na
+bearFvgTop = bearFvg ? low[2] : na
+bearFvgBot = bearFvg ? high : na
+
+var bullBoxes = array.new<box>()
+var bearBoxes = array.new<box>()
+
+if bullFvg
+    b = box.new(bar_index - 2, bullFvgTop, bar_index + 20, bullFvgBot, border_color = color.new(color.teal, 60), bgcolor = color.new(color.teal, 85))
+    array.push(bullBoxes, b)
+if bearFvg
+    b = box.new(bar_index - 2, bearFvgTop, bar_index + 20, bearFvgBot, border_color = color.new(color.red, 60), bgcolor = color.new(color.red, 85))
+    array.push(bearBoxes, b)
+
+// Inverse FVG: an FVG that gets fully closed through flips polarity and can
+// act as an opposite-direction level. We just flag the flip here (drawn in
+// a different color) as an extra confluence note -- it does not gate
+// alerts on its own.
+if array.size(bullBoxes) > 0
+    for i = array.size(bullBoxes) - 1 to 0
+        bx = array.get(bullBoxes, i)
+        bot = box.get_bottom(bx)
+        leftBar = box.get_left(bx)
+        if close < bot
+            box.set_border_color(bx, color.new(color.red, 40))
+            array.remove(bullBoxes, i)
+        else if bar_index - leftBar > 200
+            array.remove(bullBoxes, i)
+
+if array.size(bearBoxes) > 0
+    for i = array.size(bearBoxes) - 1 to 0
+        bx = array.get(bearBoxes, i)
+        top = box.get_top(bx)
+        leftBar = box.get_left(bx)
+        if close > top
+            box.set_border_color(bx, color.new(color.teal, 40))
+            array.remove(bearBoxes, i)
+        else if bar_index - leftBar > 200
+            array.remove(bearBoxes, i)
+
+// ============================================================
+// LIQUIDITY SWEEP (wick through a confirmed swing high/low, close back inside)
+// ============================================================
+sweptLow  = not na(lastSwingLow)  and low  < lastSwingLow  and close > lastSwingLow
+sweptHigh = not na(lastSwingHigh) and high > lastSwingHigh and close < lastSwingHigh
+
+var float activeSweepLowLevel  = na
+var int   activeSweepLowBar    = na
+var float activeSweepHighLevel = na
+var int   activeSweepHighBar   = na
+var bool  waitingMssUp   = false
+var bool  waitingMssDown = false
+
+if sweptLow
+    activeSweepLowLevel := low
+    activeSweepLowBar   := bar_index
+    waitingMssUp := true
+if sweptHigh
+    activeSweepHighLevel := high
+    activeSweepHighBar   := bar_index
+    waitingMssDown := true
+
+if waitingMssUp and bar_index - activeSweepLowBar > setupValidBars
+    waitingMssUp := false
+if waitingMssDown and bar_index - activeSweepHighBar > setupValidBars
+    waitingMssDown := false
+
+// ============================================================
+// SMT DIVERGENCE vs a correlated symbol
+// ============================================================
+[corrHigh, corrLow] = request.security(correlatedSym, timeframe.period, [high, low], lookahead = barmerge.lookahead_off)
+corrSwHigh = ta.pivothigh(corrHigh, swingLen, swingLen)
+corrSwLow  = ta.pivotlow(corrLow, swingLen, swingLen)
+
+var float corrLastSwingHigh = na
+var float corrLastSwingLow  = na
+if not na(corrSwHigh)
+    corrLastSwingHigh := corrSwHigh
+if not na(corrSwLow)
+    corrLastSwingLow := corrSwLow
+
+bullSMT = not na(corrLastSwingLow)  and corrLow  >= corrLastSwingLow
+bearSMT = not na(corrLastSwingHigh) and corrHigh <= corrLastSwingHigh
+
+var bool sweepHadBullSMT = false
+var bool sweepHadBearSMT = false
+if sweptLow
+    sweepHadBullSMT := bullSMT
+if sweptHigh
+    sweepHadBearSMT := bearSMT
+
+// ============================================================
+// MARKET STRUCTURE SHIFT (break of structure, confirmed by displacement + FVG)
+// ============================================================
+bullMSS = waitingMssUp   and not na(lastSwingHigh) and close > lastSwingHigh and isDisplacementUp   and bullFvg
+bearMSS = waitingMssDown and not na(lastSwingLow)  and close < lastSwingLow  and isDisplacementDown and bearFvg
+
+// ============================================================
+// OTE / GOLDEN POCKET ZONE (per side, independent state)
+// ============================================================
+var float longLegLow    = na
+var float longLegHigh   = na
+var float longZoneTop   = na
+var float longZoneBot   = na
+var int   longSetupBar  = na
+var bool  longArmed     = false
+var bool  longSmtOk     = false
+var bool  longEntryFired = false
+var box   longOteBox    = na
+
+var float shortLegLow    = na
+var float shortLegHigh   = na
+var float shortZoneTop   = na
+var float shortZoneBot   = na
+var int   shortSetupBar  = na
+var bool  shortArmed     = false
+var bool  shortSmtOk     = false
+var bool  shortEntryFired = false
+var box   shortOteBox    = na
+
+if bullMSS
+    longLegLow   := activeSweepLowLevel
+    longLegHigh  := high
+    longZoneTop  := longLegHigh - (longLegHigh - longLegLow) * oteMin
+    longZoneBot  := longLegHigh - (longLegHigh - longLegLow) * oteMax
+    longSetupBar := bar_index
+    longArmed    := true
+    longSmtOk    := sweepHadBullSMT
+    longEntryFired := false
+    waitingMssUp := false
+    longOteBox := box.new(bar_index, longZoneTop, bar_index + setupValidBars, longZoneBot, border_color = color.new(color.lime, 30), bgcolor = color.new(color.lime, 88))
+
+if bearMSS
+    shortLegHigh  := activeSweepHighLevel
+    shortLegLow   := low
+    shortZoneBot  := shortLegLow + (shortLegHigh - shortLegLow) * oteMin
+    shortZoneTop  := shortLegLow + (shortLegHigh - shortLegLow) * oteMax
+    shortSetupBar := bar_index
+    shortArmed     := true
+    shortSmtOk     := sweepHadBearSMT
+    shortEntryFired := false
+    waitingMssDown := false
+    shortOteBox := box.new(bar_index, shortZoneTop, bar_index + setupValidBars, shortZoneBot, border_color = color.new(color.maroon, 30), bgcolor = color.new(color.maroon, 88))
+
+// re-extend the zone while price keeps printing a new extreme before retracing
+if longArmed and high > longLegHigh
+    longLegHigh := high
+    longZoneTop := longLegHigh - (longLegHigh - longLegLow) * oteMin
+    longZoneBot := longLegHigh - (longLegHigh - longLegLow) * oteMax
+if shortArmed and low < shortLegLow
+    shortLegLow  := low
+    shortZoneBot := shortLegLow + (shortLegHigh - shortLegLow) * oteMin
+    shortZoneTop := shortLegLow + (shortLegHigh - shortLegLow) * oteMax
+
+if longArmed and not na(longOteBox)
+    box.set_top(longOteBox, longZoneTop)
+    box.set_bottom(longOteBox, longZoneBot)
+    box.set_right(longOteBox, bar_index + 1)
+if shortArmed and not na(shortOteBox)
+    box.set_top(shortOteBox, shortZoneTop)
+    box.set_bottom(shortOteBox, shortZoneBot)
+    box.set_right(shortOteBox, bar_index + 1)
+
+// expire / invalidate
+if longArmed and (bar_index - longSetupBar > setupValidBars or close < longLegLow)
+    longArmed := false
+if shortArmed and (bar_index - shortSetupBar > setupValidBars or close > shortLegHigh)
+    shortArmed := false
+
+// ============================================================
+// SIGNALS
+// ============================================================
+// POTENTIAL: fires once when MSS confirms the setup -- an early heads-up,
+// mirroring BGC's "Potential" alerts, before price has necessarily reached
+// the OTE zone yet.
+longPotentialSignal  = bullMSS and inKeySession and (not requireSMT or sweepHadBullSMT)
+shortPotentialSignal = bearMSS and inKeySession and (not requireSMT or sweepHadBearSMT)
+
+// ENTRY: fires once per setup, the first bar price trades into the OTE /
+// golden-pocket zone while the setup is still armed.
+touchLongZone  = longArmed  and low  <= longZoneTop  and high >= longZoneBot
+touchShortZone = shortArmed and high >= shortZoneBot and low  <= shortZoneTop
+
+longEntrySignal  = touchLongZone  and not longEntryFired  and inKeySession and (not requireSMT or longSmtOk)
+shortEntrySignal = touchShortZone and not shortEntryFired and inKeySession and (not requireSMT or shortSmtOk)
+
+if longEntrySignal
+    longEntryFired := true
+    longArmed := false
+if shortEntrySignal
+    shortEntryFired := true
+    shortArmed := false
+
+// ============================================================
+// VISUALS
+// ============================================================
+plotshape(sweptLow,  title = "Liquidity Sweep (Low)",  style = shape.triangleup,   location = location.belowbar, color = color.blue,   size = size.tiny)
+plotshape(sweptHigh, title = "Liquidity Sweep (High)", style = shape.triangledown, location = location.abovebar, color = color.orange, size = size.tiny)
+plotshape(bullMSS, title = "Bullish MSS", style = shape.labelup,   location = location.belowbar, color = color.teal, text = "MSS", textcolor = color.white, size = size.tiny)
+plotshape(bearMSS, title = "Bearish MSS", style = shape.labeldown, location = location.abovebar, color = color.red,  text = "MSS", textcolor = color.white, size = size.tiny)
+plotshape(longEntrySignal,  title = "Entry LONG",  style = shape.labelup,   location = location.belowbar, color = color.new(color.lime, 0),    text = "LONG",  textcolor = color.black, size = size.small)
+plotshape(shortEntrySignal, title = "Entry SHORT", style = shape.labeldown, location = location.abovebar, color = color.new(color.maroon, 0), text = "SHORT", textcolor = color.white, size = size.small)
+
+var table infoTable = table.new(position.top_right, 2, 3, border_width = 1)
+if barstate.islast
+    table.cell(infoTable, 0, 0, "Long setup",  text_color = color.white, bgcolor = color.new(color.gray, 0))
+    table.cell(infoTable, 1, 0, longArmed ? "ARMED" : "--", text_color = color.white, bgcolor = longArmed ? color.new(color.teal, 0) : color.new(color.gray, 50))
+    table.cell(infoTable, 0, 1, "Short setup", text_color = color.white, bgcolor = color.new(color.gray, 0))
+    table.cell(infoTable, 1, 1, shortArmed ? "ARMED" : "--", text_color = color.white, bgcolor = shortArmed ? color.new(color.maroon, 0) : color.new(color.gray, 50))
+    table.cell(infoTable, 0, 2, "SMT required", text_color = color.white, bgcolor = color.new(color.gray, 0))
+    table.cell(infoTable, 1, 2, requireSMT ? "ON" : "off", text_color = color.white, bgcolor = color.new(color.gray, 50))
+
+// ============================================================
+// ALERTS -- point these at the same webhook you already use for BGC.
+// Replace YOUR_WEBHOOK_SECRET with the value from your .env before pasting
+// into the alert's Message field (or just retype the message field in the
+// TradingView UI the same way you did for the BGC alerts).
+// ============================================================
+alertcondition(longEntrySignal,  title = "CUSTOM Entry LONG",  message = "{\"secret\": \"YOUR_WEBHOOK_SECRET\", \"signal\": \"CUSTOM_ENTRY_LONG\", \"setup\": \"sweep_mss_ote\", \"ticker\": \"{{ticker}}\", \"price\": \"{{close}}\", \"time\": \"{{time}}\"}")
+alertcondition(shortEntrySignal, title = "CUSTOM Entry SHORT", message = "{\"secret\": \"YOUR_WEBHOOK_SECRET\", \"signal\": \"CUSTOM_ENTRY_SHORT\", \"setup\": \"sweep_mss_ote\", \"ticker\": \"{{ticker}}\", \"price\": \"{{close}}\", \"time\": \"{{time}}\"}")
+alertcondition(longPotentialSignal,  title = "CUSTOM Potential LONG",  message = "{\"secret\": \"YOUR_WEBHOOK_SECRET\", \"signal\": \"CUSTOM_POTENTIAL_LONG\", \"setup\": \"sweep_mss_ote\", \"ticker\": \"{{ticker}}\", \"price\": \"{{close}}\", \"time\": \"{{time}}\"}")
+alertcondition(shortPotentialSignal, title = "CUSTOM Potential SHORT", message = "{\"secret\": \"YOUR_WEBHOOK_SECRET\", \"signal\": \"CUSTOM_POTENTIAL_SHORT\", \"setup\": \"sweep_mss_ote\", \"ticker\": \"{{ticker}}\", \"price\": \"{{close}}\", \"time\": \"{{time}}\"}")
